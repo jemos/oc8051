@@ -68,7 +68,7 @@
 // oc8051 memory
 //
 //`define OC8051_CACHE
-//`define OC8051_WB
+`define OC8051_WB
 
 //`define OC8051_RAM_XILINX
 //`define OC8051_RAM_VIRTUALSILICON
