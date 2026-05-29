@@ -1,0 +1,62 @@
+// OC8051 test program – transmits "Hello!\r\n" repeatedly via UART
+// Clock: 50 MHz, SMOD=0, TH1=0xFE → bit period = 15,360 ns (~65,104 baud)
+// NOTE: TH1=0xFF is unusable on this core — Mode 2 tf1_1 only clears when
+// tl1!=0xFF & tc1_add, so with TH1=0xFF tl1 reloads to 0xFF every overflow
+// and tf1 sticks high, leaving the UART without rising edges to shift bits.
+//
+// Each line is one 32-bit word loaded into mem[i].
+// Byte layout: mem[i][31:24]=byte@(i*4+3), ..., mem[i][7:0]=byte@(i*4)
+//
+// Byte-by-byte listing:
+// 00: 75 89 20  MOV TMOD,#0x20  (Timer1 Mode2 auto-reload)
+// 03: 75 8D FE  MOV TH1, #0xFE  (reload = 0xFE; FF would stick tf1)
+// 06: 75 8B FE  MOV TL1, #0xFE  (prime timer)
+// 09: 75 98 50  MOV SCON,#0x50  (UART Mode1, REN=1)
+// 0C: D2 8E     SETB TR1        (start Timer1)
+// 0E: 75 99 48  MOV SBUF,#'H'
+// 11: 30 99 FD  JNB TI,$        (wait TX done, offset -3)
+// 14: C2 99     CLR TI
+// 16: 75 99 65  MOV SBUF,#'e'
+// 19: 30 99 FD  JNB TI,$
+// 1C: C2 99     CLR TI
+// 1E: 75 99 6C  MOV SBUF,#'l'
+// 21: 30 99 FD  JNB TI,$
+// 24: C2 99     CLR TI
+// 26: 75 99 6C  MOV SBUF,#'l'
+// 29: 30 99 FD  JNB TI,$
+// 2C: C2 99     CLR TI
+// 2E: 75 99 6F  MOV SBUF,#'o'
+// 31: 30 99 FD  JNB TI,$
+// 34: C2 99     CLR TI
+// 36: 75 99 21  MOV SBUF,#'!'
+// 39: 30 99 FD  JNB TI,$
+// 3C: C2 99     CLR TI
+// 3E: 75 99 0D  MOV SBUF,#CR
+// 41: 30 99 FD  JNB TI,$
+// 44: C2 99     CLR TI
+// 46: 75 99 0A  MOV SBUF,#LF
+// 49: 30 99 FD  JNB TI,$
+// 4C: C2 99     CLR TI
+// 4E: 80 BE     SJMP 0x0E       (loop back to first MOV SBUF, offset -66)
+//
+// word[31:24] word[23:16] word[15:8] word[7:0]
+75208975
+8B75FE8D
+509875FE
+99758ED2
+FD993048
+997599C2
+FD993065
+997599C2
+FD99306C
+997599C2
+FD99306C
+997599C2
+FD99306F
+997599C2
+FD993021
+997599C2
+FD99300D
+997599C2
+FD99300A
+BE8099C2

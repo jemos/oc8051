@@ -1,0 +1,16 @@
+# Vivado simulation / build artifacts
+xsim_work/
+xsim.dir/
+*.log
+*.vcd
+*.wdb
+*.jou
+*.pb
+*.backup.log
+*.backup.jou
+
+# Vivado project (regenerable via create_project.tcl)
+oc8051_sea/
+
+# Local backups
+*.bak
