@@ -343,7 +343,9 @@ reg [31:0]    idat_cur,
               idat_old;
 
 reg           inc_pc_r,
-              pc_wr_r2;
+              pc_wr_r2,
+              pc_wr_r3;  // one extra cycle after pc_wr_r2 to let idat_cur
+                         // catch the new prefetch before the decoder runs
 
 reg [7:0]     cdata;
 reg           cdone;
@@ -358,8 +360,13 @@ assign wr_o       = wr_i;
 assign wr_bit_o   = wr_bit_i;
 
 //assign mem_wait   = dmem_wait || imem_wait || pc_wr_r;
-assign mem_wait   = dmem_wait || imem_wait || pc_wr_r2;
+assign mem_wait   = dmem_wait || imem_wait || pc_wr_r2 || pc_wr_r3;
 //assign mem_wait   = dmem_wait || imem_wait;
+// pc_wr_r3 covers the post-branch fetch hole: during pc_wr_r2 the ROM ack
+// for the new target address has not arrived yet (istb was dropped while
+// state == 10/01), so idat_cur stays stale. We need one more stall cycle
+// after pc_wr_r2 so the new word lands in idat_cur before the decoder
+// reads op_in from it.
 assign istb_o     = (istb || (istb_t & !iack_i)) && !dstb_o && !ea_rom_sel;
 
 assign pc_wait    = rd && (ea_rom_sel || (!istb_t && iack_i));
@@ -848,7 +855,9 @@ always @(posedge rst or posedge clk)
 begin
   if (rst) begin
     op_pos <= #1 3'h0;
-  end else if (pc_wr_r2) begin
+  end else if (pc_wr_r2 || pc_wr_r3) begin
+    // Hold op_pos at 4 across both pc_wr_r2 and pc_wr_r3 so the decoder
+    // still sees byte 0 of idat_cur after the stall.
     op_pos <= #1 3'h4;// - op_length;////****??????????
 /*  end else if (inc_pc & rd) begin
     op_pos[2]   <= #1 op_pos[2] & !op_pos[1] & op_pos[0] & (&op_length);
@@ -955,9 +964,15 @@ begin
         `OC8051_PIS_SO2: pc_buf        <= #1 pcs_result;
       endcase
 //  end else if (inc_pc) begin
-  end else begin
+  end else if (!pc_wr_r3) begin
 //
 //or just remember current
+//
+// pc_wr_r3 is the post-branch stall cycle: pc_buf has already advanced
+// from the target to target+4 during the pc_wr_r2 cycle and idat_cur is
+// just landing this cycle. Holding pc_buf here lets the decoder consume
+// idat_cur byte 0 (the target byte) at op_pos=4 on the next posedge
+// before the prefetch slides again.
       pc_buf <= #1 pc_out;
   end
 end
@@ -1143,6 +1158,7 @@ always @(posedge clk or posedge rst)
     sp_r      <= #1 1'b0;
     pc_wr_r   <= #1 1'b0;
     pc_wr_r2  <= #1 1'b0;
+    pc_wr_r3  <= #1 1'b0;
   end else begin
     rn_r      <= #1 rn;
     ri_r      <= #1 ri;
@@ -1154,6 +1170,7 @@ always @(posedge clk or posedge rst)
     sp_r      <= #1 sp;
     pc_wr_r   <= #1 pc_wr && (pc_wr_sel != `OC8051_PIS_AH);
     pc_wr_r2  <= #1 pc_wr_r;
+    pc_wr_r3  <= #1 pc_wr_r2;
   end
 
 always @(posedge clk or posedge rst)
