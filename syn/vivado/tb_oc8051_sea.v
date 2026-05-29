@@ -127,6 +127,82 @@ always @(posedge clk) begin
     dbg_shift_tr_buf <= dbg_shift_tr;
 end
 
+// ─── JNB investigation trace (PLAN.md step 1) ────────────────────────────
+// Capture the signals each candidate root cause would touch, starting from
+// the first JNB that reaches state=10 and continuing for JNB_TRACE_CYCLES
+// posedges. The first two JNB executions are within that window — first
+// should branch (TI=0 → pc_wr=1), second is the one that wrongly falls
+// through. Each row tags which JNB execution it belongs to so the two are
+// easy to compare side by side.
+localparam JNB_OPCODE       = 8'h30;
+localparam JNB_TRACE_CYCLES = 400;
+
+reg        jnb_trace_armed   = 0;
+reg        jnb_trace_active  = 0;
+integer    jnb_trace_left    = 0;
+integer    jnb_exec_count    = 0;     // number of state=10 cycles we've entered with op=JNB
+reg [1:0]  prev_state        = 2'b11;
+reg [7:0]  prev_op_cur       = 8'h00;
+
+wire [1:0] dec_state    = tb_oc8051_sea.cpu.oc8051_decoder1.state;
+wire [7:0] dec_op_cur   = tb_oc8051_sea.cpu.oc8051_decoder1.op_cur;
+wire [1:0] dec_comp_sel = tb_oc8051_sea.cpu.oc8051_decoder1.comp_sel;
+wire       dec_bit_addr = tb_oc8051_sea.cpu.oc8051_decoder1.bit_addr;
+wire       dec_pc_wr    = tb_oc8051_sea.cpu.oc8051_decoder1.pc_wr;
+wire       dec_eq       = tb_oc8051_sea.cpu.oc8051_decoder1.eq;
+wire [7:0] sfr_adr0     = tb_oc8051_sea.cpu.oc8051_sfr1.adr0;
+wire       sfr_bit_out  = tb_oc8051_sea.cpu.oc8051_sfr1.bit_out;
+wire       sfr_compwait = tb_oc8051_sea.cpu.oc8051_sfr1.comp_wait;
+wire       sfr_waitdata = tb_oc8051_sea.cpu.oc8051_sfr1.wait_data;
+wire [7:0] sfr_scon     = tb_oc8051_sea.cpu.oc8051_sfr1.oc8051_uatr1.scon;
+wire       mi_pc_wr_r2  = tb_oc8051_sea.cpu.oc8051_memory_interface1.pc_wr_r2;
+wire [15:0] mi_pc       = tb_oc8051_sea.cpu.oc8051_memory_interface1.pc;
+wire [15:0] mi_pc_buf   = tb_oc8051_sea.cpu.oc8051_memory_interface1.pc_buf;
+wire [2:0]  mi_op_pos   = tb_oc8051_sea.cpu.oc8051_memory_interface1.op_pos;
+wire [31:0] mi_idat_cur = tb_oc8051_sea.cpu.oc8051_memory_interface1.idat_cur;
+wire [31:0] mi_idat_old = tb_oc8051_sea.cpu.oc8051_memory_interface1.idat_old;
+wire        mi_iack     = tb_oc8051_sea.cpu.oc8051_memory_interface1.iack_i;
+wire [15:0] tb_wbi_adr  = wbi_adr;
+
+always @(posedge clk) begin
+    // Arm on first time we see (state=10 AND op_cur=JNB) — i.e. first JNB
+    // hitting its pc_wr-eval cycle.
+    if (!jnb_trace_armed &&
+        dec_state == 2'b10 && dec_op_cur == JNB_OPCODE) begin
+        jnb_trace_armed  <= 1'b1;
+        jnb_trace_active <= 1'b1;
+        jnb_trace_left   <= JNB_TRACE_CYCLES;
+        $display("[J] === JNB trace start ===");
+        $display("[J] cols: jnb# st op  csel ba pcwr eq | adr0 bo cw wd scon | pcwr2 pc pcbuf opp adr ia idat_cur idat_old");
+    end
+
+    if (jnb_trace_active) begin
+        // Count distinct JNB state=10 entries — rising edge of (state==10 & op==JNB)
+        if (dec_state == 2'b10 && dec_op_cur == JNB_OPCODE &&
+            !(prev_state == 2'b10 && prev_op_cur == JNB_OPCODE))
+            jnb_exec_count <= jnb_exec_count + 1;
+
+        $display("[J] %0d %b %02h  %b   %b  %b   %b  | %02h  %b  %b  %b  %02h  | %b  %04h %04h %0d %04h %b %08h %08h",
+            (dec_state == 2'b10 && dec_op_cur == JNB_OPCODE &&
+             !(prev_state == 2'b10 && prev_op_cur == JNB_OPCODE))
+                ? jnb_exec_count + 1 : jnb_exec_count,
+            dec_state, dec_op_cur, dec_comp_sel, dec_bit_addr,
+            dec_pc_wr, dec_eq,
+            sfr_adr0, sfr_bit_out, sfr_compwait, sfr_waitdata, sfr_scon,
+            mi_pc_wr_r2, mi_pc, mi_pc_buf, mi_op_pos,
+            tb_wbi_adr, mi_iack, mi_idat_cur, mi_idat_old);
+
+        prev_state  <= dec_state;
+        prev_op_cur <= dec_op_cur;
+
+        jnb_trace_left <= jnb_trace_left - 1;
+        if (jnb_trace_left <= 1) begin
+            jnb_trace_active <= 1'b0;
+            $display("[J] === JNB trace end (%0d JNB executions seen) ===", jnb_exec_count);
+        end
+    end
+end
+
 // ─── Waveform dump & timeout ──────────────────────────────────────────────
 initial begin
     $dumpfile("tb_oc8051_sea.vcd");

@@ -2,9 +2,14 @@
 
 ## Status
 
-Investigation. Root cause is partially confirmed but not yet pinpointed at
-a single signal. The first cycle of work on this branch is to nail the
-mechanism, then write the fix.
+Step 1 instrumentation has run. **The original "bit-read hazard"
+hypothesis is wrong** — JNB's `pc_wr` does fire with `eq=0` and
+`pc_buf` does land on the target. The actual bug is upstream of the
+JNB itself: after a branch, `idat_cur` stays stale for one or two
+cycles while `pc_buf` already points at the target, so the decoder
+reads the byte that *was* after the target (in the old prefetch
+window) instead of re-decoding the branch target. See **Step 1
+findings** below before reading the rest.
 
 ## Symptom
 
@@ -76,6 +81,114 @@ instruction that doesn't drive `comp_sel` explicitly falls into the DES
 comparator. For non-JNB cycles between the two JNB executions, if those
 instructions also assert `bit_addr=1` with a different `adr0`, they
 overwrite `bit_out`.
+
+## Step 1 findings (from `[J]` trace in syn/vivado/tb_oc8051_sea.v)
+
+Sample line format:
+
+```
+[J] jnb# st op  csel ba pcwr eq | adr0 bo cw wd scon | pcwr2 pc pcbuf opp adr ia idat_cur idat_old
+```
+
+### What the trace actually shows for JNB #1 (the `JNB TI,$` at 0x11)
+
+```
+[J] 1 10 30  11 1 1 0 | 00 0 1 0 50 | 0  0014 0018 4 0018 0 997599c2 fd993048   ← state=10, pc_wr=1, BRANCH
+[J] 1 01 30  01 0 0 x | 00 0 1 0 50 | 0  0014 0011 4 0018 0 997599c2 fd993048   ← state=01, pc_buf=0x11 (target!)
+[J] 1 00 00  01 0 0 x | 00 0 1 0 50 | 1  0014 0011 4 0011 0 997599c2 fd993048   ← state=00, pc_wr_r2=1, adr→0x11
+[J] 1 00 c2  01 1 0 x | 99 0 1 0 50 | 0  0011 0015 4 0011 1 997599c2 fd993048   ← op_cur=0xc2 (CLR), pcbuf=0x15, iack=1
+[J] 1 00 75  01 0 0 1 | 05 0 1 0 50 | 0  0013 0019 2 0019 1 c2fd9930 997599c2   ← idat_cur FINALLY = bytes 0x11-0x14
+```
+
+Reading this:
+
+- The JNB at 0x11 fires `pc_wr=1` with `eq=0` (TI=0 in scon=0x50). ✓
+- `pc_buf` updates to 0x11 (the target). ✓
+- One cycle later `pc_wr_r2=1` and the address bus to the ROM
+  switches to 0x11 (re-fetch the target). ✓
+- ROM `iack` arrives one cycle after that (`ia=1` in line 4).
+- **But `idat_cur` is still the *old* window `997599c2` = bytes
+  0x14-0x17.** At `op_pos=4` (default mapping → `op1 = idat_cur[7:0]`)
+  the decoder reads `0xc2` — the CLR opcode at byte 0x14, *not* the
+  JNB at byte 0x11.
+- One more cycle later `idat_cur` finally updates to `c2fd9930` =
+  bytes 0x11-0x14, but by then the decoder has already committed to
+  CLR and is walking forward through the loop body (`CLR TI` → `MOV
+  SBUF,#'e'` → `JNB TI,$ ` at 0x19 → `CLR TI` at 0x1c → …).
+
+Every subsequent JNB does the same thing: branch fires, `pc_buf`
+lands on the target, but `idat_cur` is one fetch behind so the
+decoder *re-executes the loop body that lived between the branch
+target and the JNB it just branched from*. The UART therefore gets a
+new `MOV SBUF` before the previous transmission completes, `tx_done`
+never asserts, and the monitor never sees a clean byte.
+
+### Why "bit-read hazard" looked like the culprit
+
+`oc8051_sfr.v` lines 660–667 do contain a real hazard: when a byte
+write to `SBUF` (`adr1 = 0x99`, `wr_bit_r = 0`) is in flight at the
+same time as a bit read of `TI` (`adr0 = 0x99`), the SFR steals
+`bit_out` from the writing data — for `MOV SBUF,#0x6F` (`'o'`) and
+`MOV SBUF,#0x0A` (`'\n'`) bit 1 is *set* so `bit_out=1` momentarily
+and `eq` flips to 1. The trace confirms this happens (`JNB #5` row 1
+shows `bo=1 wd=1` after MOV SBUF #'o'). But `wait_data` *also* fires
+on the same condition, the decoder stalls one cycle, and by the next
+posedge `bit_out` has been refreshed from `scon[1]` (=0) and the
+branch fires. So the bit-read hazard is real but it does **not**
+cause fall-through.
+
+### The actual bug: idat_cur lag on branch
+
+The update path in `oc8051_memory_interface.v`:
+
+```
+always @(posedge clk or posedge rst)
+  if (rst) ...
+  else if ((iack_i | ea_rom_sel) & (inc_pc | pc_wr_r2)) begin
+    idat_cur <= idat_i;
+    idat_old <= idat_cur;
+  end
+```
+
+needs `iack_i = 1` to commit a new prefetch word. During JNB the
+decoder drops `istb` (state=10 has `state[1]=1`, so
+`istb = !state[1] & stb_i_decoder` = 0), the WB interface drops
+`stb_o`, and the ROM drops `ack_o`. So during the JNB's state=10
+and state=01 cycles `iack_i = 0`, and the cycle where `pc_wr_r2`
+asserts coincides with `iack_i = 0` — the update doesn't fire on
+the cycle the branch commits. By the time `iack_i` returns to 1
+(one cycle later, when state=00 and the ROM has responded to the
+new address) the decoder is already running with the old window.
+
+The half-stale `idat_cur` then maps `op_pos=4` to whichever byte
+sat at offset 0 of the *previous* fetch — which is the byte at the
+end of the loop body, not the target.
+
+## What changes for the fix
+
+- The fix lives in `oc8051_memory_interface.v` (idat / op_pos path),
+  not in `oc8051_sfr.v`.
+- Option A: stall the decoder one extra cycle after `pc_wr_r2`
+  until `iack_i` arrives so `idat_cur` has the new window before
+  state=00 re-decodes. Concretely, OR `pc_wr_r2 & !iack_i` into
+  `mem_wait` (or feed an explicit `imem_wait_r` covering the
+  post-branch fetch hole). Minimal RTL diff, no logic change to the
+  decoder.
+- Option B: gate the `op_pos` reset on `iack_i` so `op_pos<=4`
+  only fires when the new data is actually present. Requires moving
+  the `op_pos<=4` branch out of the `pc_wr_r2`-triggered block at
+  ~line 851 and making it `iack_i & pc_wr_r2`.
+- Option C: let the decoder pull from `idat_i` (the bus) directly
+  on the first post-branch state=00 cycle, bypassing `idat_cur`.
+  Largest diff, easiest to get wrong.
+
+Option A is the leading fix. Verify with the same `[J]` trace —
+after the fix, the cycle after `pc_wr_r2=1` should still be `state=00`
+**with `mem_wait=1`** and `op_cur` undriven; the cycle after that
+should have `iack=1`, `idat_cur` updated to the target window, and
+`op_cur = 0x30` (JNB) decoded again from the target. The CPU should
+loop at the JNB until TI is set, the UART should complete the byte,
+and the monitor should print `Hello!`.
 
 ## Investigation plan
 
