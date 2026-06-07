@@ -79,35 +79,93 @@ oc8051_wb_ram ram (
     .we_i(wbd_we), .stb_i(wbd_stb), .cyc_i(wbd_cyc), .ack_o(wbd_ack)
 );
 
-// ─── UART RX monitor ─────────────────────────────────────────────────────
+// ─── UART RX monitor (clk-synchronous FSM) ───────────────────────────────
 // SMOD=0, TH1=0xFE → tf1 rising edge every 24 clk, shift_tr every 48 clk,
-// bit period = 16 × 48 × 20 ns = 15,360 ns (~65,104 baud).
-localparam BAUD_NS      = 15360;
-localparam HALF_BAUD_NS = BAUD_NS / 2;
+// bit shift every 16 × 48 = 768 clk → bit period 15,360 ns @ 50 MHz.
+//
+// The previous @(negedge uart_txd) + #delay decoder dropped/garbled bytes:
+// any TXD transition that fell inside the 9.5-bit body window (either
+// intra-byte 1→0 data transitions or a fast-CPU start bit) could re-trigger
+// (or be lost by) the always block and clobber rxbyte/rxbit. Replacing it
+// with a clk-synchronous FSM eliminates re-entrance and lets us sample
+// every bit relative to the same reference edge.
+localparam integer BAUD_CLKS      = 16 * 48;        // 768
+localparam integer HALF_BAUD_CLKS = BAUD_CLKS / 2;  // 384
 
-reg [7:0]  rxbyte;
-integer    rxbit;
-integer    char_cnt = 0;
+localparam UART_IDLE  = 3'd0;
+localparam UART_START = 3'd1;
+localparam UART_DATA  = 3'd2;
+localparam UART_STOP  = 3'd3;
 
-always @(negedge uart_txd) begin : uart_monitor
-    // Possible start bit — confirm after half period
-    #(HALF_BAUD_NS);
-    if (uart_txd == 1'b0) begin
-        rxbyte = 8'h00;
-        for (rxbit = 0; rxbit < 8; rxbit = rxbit + 1) begin
-            #(BAUD_NS);
-            rxbyte[rxbit] = uart_txd;   // LSB first
+reg [2:0]  uart_state    = UART_IDLE;
+reg [9:0]  uart_timer    = 0;
+reg [2:0]  uart_bit_idx  = 0;
+reg [7:0]  uart_rx_byte  = 8'h00;
+
+integer    char_cnt        = 0;
+integer    starts_detected = 0;
+integer    framing_errors  = 0;
+
+reg uart_txd_q = 1'b1;
+
+always @(posedge clk) begin
+    uart_txd_q <= uart_txd;
+
+    case (uart_state)
+        UART_IDLE: begin
+            // Rising→falling on TXD: candidate start bit.
+            if (uart_txd_q && !uart_txd) begin
+                starts_detected <= starts_detected + 1;
+                uart_state      <= UART_START;
+                uart_timer      <= 10'd1;
+            end
         end
-        #(BAUD_NS); // stop bit
-        char_cnt = char_cnt + 1;
-        if (rxbyte == 8'h0A)
-            $display("[UART]"); // newline — end of message
-        else if (rxbyte >= 8'h20 && rxbyte < 8'h7F)
-            $write("%s", rxbyte);
-        else
-            $write("[0x%02X]", rxbyte);
-        $fflush();
-    end
+
+        UART_START: begin
+            // Sample mid-start-bit (HALF_BAUD_CLKS after the falling edge).
+            if (uart_timer == HALF_BAUD_CLKS - 1) begin
+                if (uart_txd == 1'b0) begin
+                    uart_state   <= UART_DATA;
+                    uart_timer   <= 10'd0;
+                    uart_bit_idx <= 3'd0;
+                end else begin
+                    // Glitch — not a real start bit.
+                    framing_errors <= framing_errors + 1;
+                    uart_state     <= UART_IDLE;
+                end
+            end else uart_timer <= uart_timer + 10'd1;
+        end
+
+        UART_DATA: begin
+            // Sample data bit BAUD_CLKS clocks after mid-start-bit (and
+            // BAUD_CLKS apart thereafter) — i.e. mid-data-bit.
+            if (uart_timer == BAUD_CLKS - 1) begin
+                uart_rx_byte[uart_bit_idx] <= uart_txd;
+                uart_timer <= 10'd0;
+                if (uart_bit_idx == 3'd7) uart_state <= UART_STOP;
+                else                      uart_bit_idx <= uart_bit_idx + 3'd1;
+            end else uart_timer <= uart_timer + 10'd1;
+        end
+
+        UART_STOP: begin
+            // Sample mid-stop-bit, then print and rearm.
+            if (uart_timer == BAUD_CLKS - 1) begin
+                char_cnt <= char_cnt + 1;
+                if (uart_txd != 1'b1) framing_errors <= framing_errors + 1;
+                if (uart_rx_byte == 8'h0A)
+                    $display("[UART]");
+                else if (uart_rx_byte >= 8'h20 && uart_rx_byte < 8'h7F)
+                    $write("%s", uart_rx_byte);
+                else
+                    $write("[0x%02X]", uart_rx_byte);
+                $fflush();
+                uart_state <= UART_IDLE;
+                uart_timer <= 10'd0;
+            end else uart_timer <= uart_timer + 10'd1;
+        end
+
+        default: uart_state <= UART_IDLE;
+    endcase
 end
 
 // ─── Stats: count SBUF writes, tx_done events, shift_tr edges ────────────
@@ -211,6 +269,8 @@ initial begin
     $display("\nSim done: %0d ms, %0d chars received.", SIM_MS, char_cnt);
     $display("[DBG] sbuf_writes=%0d tx_done_events=%0d shift_tr_events=%0d",
              sbuf_writes, tx_done_events, shift_tr_events);
+    $display("[DBG] uart starts_detected=%0d framing_errors=%0d",
+             starts_detected, framing_errors);
     $finish;
 end
 
