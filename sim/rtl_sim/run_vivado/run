@@ -1,0 +1,159 @@
+#!/bin/bash
+#
+# Vivado xsim equivalent of ../run (NC-Verilog).
+# Must be run from sim/rtl_sim/run_vivado/ (xvlog/xelab/xsim
+# look for xsim.dir/ in the working directory).
+#
+# Usage:
+#   cd sim/rtl_sim/run_vivado
+#   ./run
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
+OUT_DIR="../out"
+BENCH_IN="../../../bench/in"
+
+INTERNAL_TESTS=(testall lcall r_bank test_xram xrom_test div16u \
+    interrupt_test timer_test counter_test timer2_test serial_test \
+    negcnt gcd int2bin cast divmul fib sort sqroot xram)
+
+EXTERNAL_TESTS=(testall lcall r_bank test_xram xrom_test div16u \
+    interrupt_test serial_test \
+    negcnt gcd int2bin cast divmul fib sort sqroot xram)
+
+failed_i=0
+failed_x=0
+all_i=0
+all_x=0
+
+# ---------------------------------------------------------------------------
+# Clean previous build artifacts
+# ---------------------------------------------------------------------------
+rm -rf xsim.dir xvlog.pb xelab.pb xvlog.log xelab.log
+
+# ---------------------------------------------------------------------------
+# Compile
+# ---------------------------------------------------------------------------
+echo ""
+echo "	@@@"
+echo "	@@@ Compiling sources (xvlog)"
+echo "	@@@"
+
+xvlog --prj sources.prj \
+      -i ../run \
+      -i ../../../bench/verilog \
+      -i ../../../rtl/verilog \
+      --nolog 2>&1 | tee "$OUT_DIR/xvlog.out"
+
+if [ ${PIPESTATUS[0]} -ne 0 ]; then
+    echo "	@@@ FAILED"
+    exit 1
+fi
+echo "	@@@ Passed"
+
+# ---------------------------------------------------------------------------
+# Elaborate
+# ---------------------------------------------------------------------------
+echo ""
+echo "	@@@"
+echo "	@@@ Building design hierarchy (xelab)"
+echo "	@@@"
+
+xelab work.oc8051_tb \
+      --snapshot oc8051_tb_snap \
+      --nolog 2>&1 | tee "$OUT_DIR/xelab.out"
+
+if [ ${PIPESTATUS[0]} -ne 0 ]; then
+    echo "	@@@ FAILED"
+    exit 1
+fi
+echo "	@@@ Passed"
+
+# ---------------------------------------------------------------------------
+# Helper: run one simulation and check pass/fail
+# ---------------------------------------------------------------------------
+run_sim() {
+    local out_file="$1"
+
+    xsim oc8051_tb_snap \
+         --tclbatch batch.tcl \
+         --nolog 2>&1 | tee "$OUT_DIR/xsim.out"
+
+    cp "$OUT_DIR/xsim.out" "$out_file"
+
+    if tail -5 "$out_file" | grep -q "Passed"; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Internal ROM tests
+# ---------------------------------------------------------------------------
+echo ""
+echo "	@@@"
+echo "	@@@ Testing programs from internal ROM"
+echo "	@@@"
+
+cp ../oc8051_eai.in ../oc8051_ea.in
+
+i=0
+for test in "${INTERNAL_TESTS[@]}"; do
+    i=$((i + 1))
+    echo ""
+    echo "	###"
+    echo "	### Running test ${i}: ${test}"
+    echo "	###"
+
+    cp "$BENCH_IN/${test}.in" "$BENCH_IN/oc8051_rom.in"
+
+    all_i=$((all_i + 1))
+    if run_sim "$OUT_DIR/${test}.out"; then
+        echo "	### Passed"
+    else
+        echo "	### FAILED"
+        failed_i=$((failed_i + 1))
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# External ROM tests
+# ---------------------------------------------------------------------------
+echo ""
+echo "	@@@"
+echo "	@@@ Testing programs from external ROM"
+echo "	@@@"
+
+cp ../oc8051_eax.in ../oc8051_ea.in
+
+i=0
+for test in "${EXTERNAL_TESTS[@]}"; do
+    i=$((i + 1))
+    echo ""
+    echo "	###"
+    echo "	### Running test ${i}: ${test}"
+    echo "	###"
+
+    cp "$BENCH_IN/${test}.in" "$BENCH_IN/oc8051_xrom.in"
+    cp ../oc8051_eax.in ../oc8051_ea.in
+
+    all_x=$((all_x + 1))
+    if run_sim "$OUT_DIR/x_${test}.out"; then
+        echo "	### Passed"
+    else
+        echo "	### FAILED"
+        failed_x=$((failed_x + 1))
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+echo ""
+echo "	###"
+echo "	### Failed ${failed_i} of ${all_i} internal tests"
+echo "	###"
+echo "	### Failed ${failed_x} of ${all_x} external tests"
+echo "	###"
